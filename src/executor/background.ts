@@ -13,11 +13,19 @@ interface Jobs {
   kill(id: string, caller: string, reason?: string): unknown
   readonly events: { subscribe(filter: { owner: string }, listener: (event: { type: string }) => void): () => void }
 }
-/** What the Executor uses of DSH's subagents: joining a worker's subagents that work, its subagents, and releasing them. */
+/**
+ * What the Executor uses of DSH's subagents: joining a worker's subagents that work, its subagents, and releasing them.
+ * DSH 0.2.1 named these `waitForChildren`, `listChildren` and `drainChildren`; 0.2.2 removed all three in favour of
+ * `waitForTreeWork`, `listDescendants` and `drainDescendants`, which work on a whole tree. A profile has one or the other,
+ * so every member is optional and each has a twin.
+ */
 interface Subagents {
-  waitForChildren(parent: Agent): Promise<boolean>
-  listChildren(parentSessionId: string): Promise<readonly { id: string }[]>
-  drainChildren(parent: Agent, childIds: readonly string[]): Promise<void>
+  waitForChildren?(parent: Agent): Promise<boolean>
+  waitForTreeWork?(root: Agent): Promise<boolean>
+  listChildren?(parentSessionId: string): Promise<readonly { id: string }[]>
+  listDescendants?(rootSessionId: string, signal?: AbortSignal): Promise<readonly { id: string; kind?: string }[]>
+  drainChildren?(parent: Agent, childIds: readonly string[]): Promise<void>
+  drainDescendants?(parents: readonly Agent[]): Promise<void>
 }
 /** How long a stop waits for a killed job to end, collecting its end so the worker is not woken to hear of it. */
 const KILL_WAIT_MS = 10_000
@@ -49,7 +57,9 @@ const joins = new WeakMap<Agent, Promise<boolean>>()
 function childrenEnd(subagents: Subagents, agent: Agent): Promise<boolean> {
   let join = joins.get(agent)
   if (!join) {
-    join = subagents.waitForChildren(agent).finally(() => { joins.delete(agent) })
+    const wait = subagents.waitForChildren?.(agent) ?? subagents.waitForTreeWork?.(agent)
+    if (!wait) return Promise.resolve(false)
+    join = wait.finally(() => { joins.delete(agent) })
     joins.set(agent, join)
   }
   return join
@@ -141,10 +151,19 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
 export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
   const subagents = subagentsOf(ctx)
   if (!subagents) return
-  // The catalog lists every subagent the Session had; one that ended has no agent.
-  const live = (await subagents.listChildren(agent.id)).map(child => child.id).filter(id => ctx.agents.get(id as SessionId))
+  // The live members of the worker's tree: a older profile lists the direct children by loadable Agent, a newer one the
+  // whole tree by catalog rows. Either way a member that ended is gone from the DSH agent registry.
+  const listed = subagents.listChildren
+    ? (await subagents.listChildren(agent.id)).map(child => child.id)
+    : (await subagents.listDescendants?.(agent.id) ?? []).filter(row => row.kind !== 'diagnostic').map(row => row.id)
+  const live = listed.filter(id => ctx.agents.get(id as SessionId))
   if (!live.length) return
-  try { await until(subagents.drainChildren(agent, live), undefined, DRAIN_LIMIT_MS) }
+  try {
+    const drain = subagents.drainChildren
+      ? subagents.drainChildren(agent, live)
+      : subagents.drainDescendants?.([agent]) ?? Promise.resolve()
+    await until(drain, undefined, DRAIN_LIMIT_MS)
+  }
   finally {
     if (agent.status !== 'idle') cancelled.add(agent)
     agent.cancel({ kind: 'user' }, { keepInbox })
