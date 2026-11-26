@@ -29,6 +29,18 @@ export function sameDirectory(a: string, b: string): boolean {
 export function withoutDirectory(path: string, dir: string): string {
   return path.split(delimiter).filter(entry => !sameDirectory(entry, dir)).join(delimiter)
 }
+/**
+ * Converts a platform PATH list into the POSIX form an MSYS `sh` understands (`C:\tools` becomes `/c/tools`).
+ * Outside Windows the value is returned unchanged.
+ */
+export function posixPath(path: string): string {
+  if (process.platform !== 'win32') return path
+  return path.split(delimiter).map(entry => {
+    const drive = /^([A-Za-z]):[\\/](.*)$/.exec(entry)
+    if (drive) return `/${drive[1]!.toLowerCase()}/${drive[2]!.replaceAll('\\', '/')}`
+    return entry.replaceAll('\\', '/')
+  }).join(':')
+}
 
 /**
  * The variables that tell git which repository, work tree and index to act on. A host started inside git, such as by
@@ -60,8 +72,9 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
 /** True when a regular file starts with the dsh-superagent marker in its first two lines; a symbolic link, directory, or other non-regular file never counts as written by dsh-superagent. */
 async function written(file: string): Promise<boolean> {
   if (!(await lstat(file)).isFile()) return false
-  const head = (await readFile(file, 'utf8')).split('\n', 2)
-  return [MARKER, ...LEGACY_MARKERS].some(marker => head.includes(marker))
+  const head = (await readFile(file, 'utf8')).split('\n', 2).map(line => line.replace(/\r$/, ''))
+  // A batch shim carries the marker behind REM, because `#` is not a comment in cmd.exe.
+  return [MARKER, ...LEGACY_MARKERS].some(marker => head.some(line => line === marker || line === `REM ${marker}`))
 }
 async function own(file: string, text: string, mode = 0o644): Promise<void> {
   let foreign = false
@@ -97,10 +110,34 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   ].join('\n')
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
+  /**
+   * Writes the same shim as a batch file for Windows, where the worker's shell is PowerShell: it resolves `gh` through
+   * PATHEXT and cannot execute an extensionless `#!/bin/sh` script. `%*` forwards the arguments unchanged.
+   */
+  const batch = async (name: string, body: string): Promise<void> => {
+    if (process.platform !== 'win32') return
+    const temporary = join(dir, `.${name}.${process.pid}.tmp`)
+    await writeFile(temporary, `@echo off\r\nREM ${MARKER}\r\n${body}\r\n`, { mode: 0o755 })
+    await rename(temporary, join(dir, `${name}.cmd`))
+    kept.add(`${name}.cmd`)
+  }
+  const batchRun = (program: string): string => [
+    'setlocal',
+    // The installation's own shim directory leaves PATH so a wrapper reaching for `gh` by name finds the real program.
+    `set "REST=%PATH:${dir};=%"`,
+    `set "REST=%REST:;${dir}=%"`,
+    'set "PATH=%REST%"',
+    `"${program}" %*`,
+  ].join('\r\n')
+  const batchFail = (message: string): string => `echo ${message} 1>&2\r\nexit /b 1`
   await shim('gh', run(github.cli))
+  await batch('gh', batchRun(github.cli))
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
+  await batch('lark-cli', feishu ? batchRun(feishu.cli) : batchFail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
-    await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
+    const message = `${name} is blocked in this installation; use gh, which acts as ${github.login}.`
+    await shim(name, fail(message))
+    await batch(name, batchFail(message))
   }
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
   await own(workerGitConfig(stateDir), [
